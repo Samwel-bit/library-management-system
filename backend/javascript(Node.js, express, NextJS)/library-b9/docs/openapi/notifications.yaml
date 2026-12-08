@@ -1,0 +1,675 @@
+openapi: 3.0.3
+info:
+  title: Kisii University LMS - Notifications API (B9)
+  version: 0.1.0
+  description: |
+    First draft of module B9: email and SMS notifications, loan reminders, overdue alerts, reservation updates and notification history.
+    All operations require a JWT; there are no public endpoints.
+
+    Assumptions (to be confirmed):
+    - The Error schema and pagination pattern are proposals until agreed centrally.
+    - Identifiers are UUID strings. Date-times are ISO 8601 in UTC.
+    - JWT roles are member, librarian, admin and service (for module-to-module calls); sub equals member_id for members.
+    - B2 owns contact details, B3 owns loans, B4 owns reservations.
+
+    Unresolved questions:
+    - Which email and SMS providers will be used?
+    - Do B3 and B4 call these endpoints, or does a scheduled job in B9 trigger reminders?
+    - How many days before the due date should reminders be sent?
+    - Do members need notification preferences or opt-out?
+    - Will providers send delivery receipts?
+servers:
+- url: /v1
+tags:
+- name: notifications
+  description: Email and SMS notifications
+security:
+- bearer_auth: []
+paths:
+  /notifications:
+    get:
+      tags:
+      - notifications
+      operationId: list_notifications
+      summary: List notification history
+      description: Newest first. Members see only their own (identity from the JWT); librarians and admins
+        see all and may filter by member_id.
+      parameters:
+      - name: page
+        in: query
+        required: false
+        description: Page number
+        schema:
+          type: integer
+          minimum: 1
+          default: 1
+      - name: page_size
+        in: query
+        required: false
+        description: Items per page
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 20
+      - name: member_id
+        in: query
+        required: false
+        description: Filter by member
+        schema:
+          type: string
+          format: uuid
+      - name: status
+        in: query
+        required: false
+        description: Filter by status
+        schema:
+          type: string
+          enum:
+          - queued
+          - sent
+          - failed
+      - name: type
+        in: query
+        required: false
+        description: Filter by type
+        schema:
+          type: string
+          enum:
+          - general
+          - loan_reminder
+          - overdue_alert
+          - reservation_update
+      - name: channel
+        in: query
+        required: false
+        description: Filter by channel
+        schema:
+          type: string
+          enum:
+          - email
+          - sms
+      responses:
+        '200':
+          description: One page of notifications
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotificationList'
+              example:
+                data:
+                - notification_id: 9a1f3c52-2222-4a4e-b5c4-0a2f2f6f6b21
+                  member_id: 5d2b7c9e-1111-4c3a-9d2e-123456789abc
+                  type: general
+                  channel: email
+                  subject: Library notice
+                  message: The library closes at 17:00 today.
+                  status: queued
+                  attempts: 0
+                  loan_id: null
+                  reservation_id: null
+                  failure_reason: null
+                  created_at: '2026-12-04T19:00:00Z'
+                  sent_at: null
+                meta:
+                  page: 1
+                  page_size: 20
+                  total_items: 1
+                  total_pages: 1
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    post:
+      tags:
+      - notifications
+      operationId: send_notification
+      summary: Send a general notification
+      description: 'Send a custom message to one member. Asynchronous: 202 means queued, not delivered.
+        Requires librarian, admin or service role. The recipient address is taken from B2, never from
+        the client.'
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        required: true
+        description: Unique per intended notification. A repeat with the same body returns the original;
+          with a different body returns 409. Header name is exempt from snake_case.
+        schema:
+          type: string
+          minLength: 8
+          maxLength: 64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GeneralRequest'
+            example:
+              member_id: 5d2b7c9e-1111-4c3a-9d2e-123456789abc
+              channel: email
+              subject: Library notice
+              message: The library closes at 17:00 today.
+      responses:
+        '202':
+          description: Queued for delivery
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Notification'
+              example:
+                notification_id: 9a1f3c52-2222-4a4e-b5c4-0a2f2f6f6b21
+                member_id: 5d2b7c9e-1111-4c3a-9d2e-123456789abc
+                type: general
+                channel: email
+                subject: Library notice
+                message: The library closes at 17:00 today.
+                status: queued
+                attempts: 0
+                loan_id: null
+                reservation_id: null
+                failure_reason: null
+                created_at: '2026-12-04T19:00:00Z'
+                sent_at: null
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /notifications/loan-reminders:
+    post:
+      tags:
+      - notifications
+      operationId: send_loan_reminder
+      summary: Send a loan due-date reminder
+      description: 'Member and due date are read from B3. Returns 409 if the loan is returned or already
+        overdue. Asynchronous: 202 means queued, not delivered. Requires librarian, admin or service role.
+        The recipient address is taken from B2, never from the client.'
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        required: true
+        description: Unique per intended notification. A repeat with the same body returns the original;
+          with a different body returns 409. Header name is exempt from snake_case.
+        schema:
+          type: string
+          minLength: 8
+          maxLength: 64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoanRequest'
+            example:
+              loan_id: 3e6a1d20-3333-4f1a-8c11-abcdefabcdef
+              channel: sms
+      responses:
+        '202':
+          description: Queued for delivery
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Notification'
+              example:
+                notification_id: 9a1f3c52-2222-4a4e-b5c4-0a2f2f6f6b21
+                member_id: 5d2b7c9e-1111-4c3a-9d2e-123456789abc
+                type: loan_reminder
+                channel: sms
+                subject: null
+                message: 'Reminder: your library loan is due on 2099-01-10.'
+                status: queued
+                attempts: 0
+                loan_id: 3e6a1d20-3333-4f1a-8c11-abcdefabcdef
+                reservation_id: null
+                failure_reason: null
+                created_at: '2026-12-04T19:00:00Z'
+                sent_at: null
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /notifications/overdue-alerts:
+    post:
+      tags:
+      - notifications
+      operationId: send_overdue_alert
+      summary: Send an overdue alert
+      description: 'Returns 409 unless B3 reports the loan as unreturned and past due. Asynchronous: 202
+        means queued, not delivered. Requires librarian, admin or service role. The recipient address
+        is taken from B2, never from the client.'
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        required: true
+        description: Unique per intended notification. A repeat with the same body returns the original;
+          with a different body returns 409. Header name is exempt from snake_case.
+        schema:
+          type: string
+          minLength: 8
+          maxLength: 64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoanRequest'
+            example:
+              loan_id: 3e6a1d20-3333-4f1a-8c11-abcdefabcdef
+              channel: sms
+      responses:
+        '202':
+          description: Queued for delivery
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Notification'
+              example:
+                notification_id: 9a1f3c52-2222-4a4e-b5c4-0a2f2f6f6b21
+                member_id: 5d2b7c9e-1111-4c3a-9d2e-123456789abc
+                type: overdue_alert
+                channel: sms
+                subject: null
+                message: Your library loan was due on 2026-11-01. Please return it.
+                status: queued
+                attempts: 0
+                loan_id: 3e6a1d20-3333-4f1a-8c11-abcdefabcdef
+                reservation_id: null
+                failure_reason: null
+                created_at: '2026-12-04T19:00:00Z'
+                sent_at: null
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /notifications/reservation-updates:
+    post:
+      tags:
+      - notifications
+      operationId: send_reservation_update
+      summary: Send a reservation status update
+      description: 'Member and current status are read from B4. Asynchronous: 202 means queued, not delivered.
+        Requires librarian, admin or service role. The recipient address is taken from B2, never from
+        the client.'
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        required: true
+        description: Unique per intended notification. A repeat with the same body returns the original;
+          with a different body returns 409. Header name is exempt from snake_case.
+        schema:
+          type: string
+          minLength: 8
+          maxLength: 64
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReservationRequest'
+            example:
+              reservation_id: 4f7b2e31-4444-4a2b-9d22-fedcbafedcba
+              channel: email
+      responses:
+        '202':
+          description: Queued for delivery
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Notification'
+              example:
+                notification_id: 9a1f3c52-2222-4a4e-b5c4-0a2f2f6f6b21
+                member_id: 5d2b7c9e-1111-4c3a-9d2e-123456789abc
+                type: reservation_update
+                channel: email
+                subject: Reservation update
+                message: 'Your reservation status is now: ready.'
+                status: queued
+                attempts: 0
+                loan_id: null
+                reservation_id: 4f7b2e31-4444-4a2b-9d22-fedcbafedcba
+                failure_reason: null
+                created_at: '2026-12-04T19:00:00Z'
+                sent_at: null
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /notifications/{notification_id}:
+    get:
+      tags:
+      - notifications
+      operationId: get_notification
+      summary: Get a notification and its delivery status
+      description: Members may read only their own.
+      parameters:
+      - name: notification_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Notification
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Notification'
+              example:
+                notification_id: 9a1f3c52-2222-4a4e-b5c4-0a2f2f6f6b21
+                member_id: 5d2b7c9e-1111-4c3a-9d2e-123456789abc
+                type: general
+                channel: email
+                subject: Library notice
+                message: The library closes at 17:00 today.
+                status: sent
+                attempts: 1
+                loan_id: null
+                reservation_id: null
+                failure_reason: null
+                created_at: '2026-12-04T19:00:00Z'
+                sent_at: '2026-12-04T19:00:05Z'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /notifications/{notification_id}/retry:
+    post:
+      tags:
+      - notifications
+      operationId: retry_notification
+      summary: Retry a failed notification (proposed)
+      description: 'PROPOSED: not named in the guidelines; needed to recover from provider failures. Asynchronous.
+        Only failed notifications, at most 3 attempts in total. Requires librarian or admin.'
+      parameters:
+      - name: notification_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '202':
+          description: Queued again
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Notification'
+              example:
+                notification_id: 9a1f3c52-2222-4a4e-b5c4-0a2f2f6f6b21
+                member_id: 5d2b7c9e-1111-4c3a-9d2e-123456789abc
+                type: general
+                channel: email
+                subject: Library notice
+                message: The library closes at 17:00 today.
+                status: queued
+                attempts: 1
+                loan_id: null
+                reservation_id: null
+                failure_reason: null
+                created_at: '2026-12-04T19:00:00Z'
+                sent_at: null
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+components:
+  securitySchemes:
+    bearer_auth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    GeneralRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - member_id
+      - channel
+      - message
+      properties:
+        member_id:
+          type: string
+          format: uuid
+        channel:
+          type: string
+          enum:
+          - email
+          - sms
+        subject:
+          type: string
+          minLength: 1
+          maxLength: 120
+          description: Required for email, not allowed for sms
+        message:
+          type: string
+          minLength: 1
+          maxLength: 1000
+          description: At most 160 characters for sms
+    LoanRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - loan_id
+      - channel
+      properties:
+        loan_id:
+          type: string
+          format: uuid
+        channel:
+          type: string
+          enum:
+          - email
+          - sms
+    ReservationRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - reservation_id
+      - channel
+      properties:
+        reservation_id:
+          type: string
+          format: uuid
+        channel:
+          type: string
+          enum:
+          - email
+          - sms
+    Notification:
+      type: object
+      required:
+      - notification_id
+      - member_id
+      - type
+      - channel
+      - message
+      - status
+      - attempts
+      - created_at
+      properties:
+        notification_id:
+          type: string
+          format: uuid
+        member_id:
+          type: string
+          format: uuid
+        type:
+          type: string
+          enum:
+          - general
+          - loan_reminder
+          - overdue_alert
+          - reservation_update
+        channel:
+          type: string
+          enum:
+          - email
+          - sms
+        subject:
+          type: string
+          nullable: true
+        message:
+          type: string
+        status:
+          type: string
+          enum:
+          - queued
+          - sent
+          - failed
+          description: sent means accepted by the provider, not proof of receipt
+        attempts:
+          type: integer
+          minimum: 0
+          maximum: 3
+        loan_id:
+          type: string
+          nullable: true
+          format: uuid
+        reservation_id:
+          type: string
+          nullable: true
+          format: uuid
+        failure_reason:
+          type: string
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        sent_at:
+          type: string
+          nullable: true
+          format: date-time
+    PageMeta:
+      type: object
+      required:
+      - page
+      - page_size
+      - total_items
+      - total_pages
+      properties:
+        page:
+          type: integer
+          minimum: 0
+        page_size:
+          type: integer
+          minimum: 0
+        total_items:
+          type: integer
+          minimum: 0
+        total_pages:
+          type: integer
+          minimum: 0
+    NotificationList:
+      type: object
+      required:
+      - data
+      - meta
+      properties:
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/Notification'
+        meta:
+          $ref: '#/components/schemas/PageMeta'
+    Error:
+      type: object
+      required:
+      - error
+      properties:
+        error:
+          type: object
+          required:
+          - code
+          - message
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+  responses:
+    BadRequest:
+      description: Invalid input
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Unauthorized:
+      description: Missing or invalid token
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Forbidden:
+      description: Not permitted
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    NotFound:
+      description: Resource not found
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Conflict:
+      description: Conflicts with current state
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    InternalError:
+      description: Unexpected server error
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
